@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitor del mando</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; background: #f8fafc; color: #0f172a; }
+  button { font-size: 15px; padding: 8px 12px; margin: 4px 4px 4px 0; border-radius: 6px; border: 1px solid #94a3b8; background: #fff; cursor: pointer; }
+  button.main { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px; min-width: 280px; }
+  table { border-collapse: collapse; }
+  td { padding: 3px 10px 3px 0; font-variant-numeric: tabular-nums; }
+  td.v { text-align: right; min-width: 80px; font-weight: 600; }
+  .bad { color: #dc2626; } .good { color: #16a34a; }
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; max-height: 140px; overflow: auto; color: #475569; }
+  canvas { background: #0f172a; border-radius: 8px; }
+</style>
+</head>
+<body>
+<h2>Monitor del mando laparoscópico</h2>
+<p>Funciona en Chrome o Edge (PC) y Chrome en Android. No funciona en iPad ni Safari.</p>
+<button class="main" id="connect">Conectar</button>
+<button data-cmd="ZERO">Cero de ángulos</button>
+<button data-cmd="HOME">Home de profundidad</button>
+<button data-cmd="GRIP OPEN">Gatillo abierto</button>
+<button data-cmd="GRIP CLOSED">Gatillo cerrado</button>
+<button data-cmd="INFO">Info</button>
+<button id="drift">Prueba de deriva (10 min)</button>
+<span id="rate"></span>
+
+<div class="row">
+  <div class="card" id="cardL"></div>
+  <div class="card" id="cardR"></div>
+  <canvas id="view" width="320" height="320" title="Vista desde arriba de la punta"></canvas>
+</div>
+<div class="card" style="margin-top:12px"><div id="log"></div></div>
+
+<script>
+const AXES = [["p","Pitch (°)"],["y","Yaw (°)"],["r","Roll (°)"],["d","Profundidad (mm)"],["g","Gatillo (0-1)"]];
+const BITS = ["pitch","yaw","roll","inserción","gatillo"];
+let port, writer, last = {}, frames = 0, driftStart = null;
+
+function log(s) { const el = document.getElementById("log"); el.textContent = (s + "\n" + el.textContent).slice(0, 4000); }
+
+function renderCard(id, name, m) {
+  const el = document.getElementById(id);
+  if (!m) { el.innerHTML = `<b>Mando ${name}</b><br>sin datos`; return; }
+  const rows = AXES.map(([k, label]) => `<tr><td>${label}</td><td class="v">${Number(m[k]).toFixed(k === "g" ? 2 : 1)}</td></tr>`).join("");
+  const st = BITS.map((b, i) => `<span class="${(m.s >> i) & 1 ? "good" : "bad"}">${b}</span>`).join(" · ");
+  let drift = "";
+  if (driftStart && driftStart[name]) {
+    const d0 = driftStart[name];
+    drift = `<br>Deriva: pitch ${(m.p - d0.p).toFixed(2)}°, yaw ${(m.y - d0.y).toFixed(2)}°, prof. ${(m.d - d0.d).toFixed(1)} mm`;
+  }
+  el.innerHTML = `<b>Mando ${name}</b><table>${rows}</table><small>Imanes: ${st}</small>${drift}`;
+}
+
+// Punta = fulcro + d * Rx(pitch) * Ry(yaw) * (0,0,-1)   (ver docs/protocolo.md)
+function tip(m) {
+  const p = m.p * Math.PI / 180, y = m.y * Math.PI / 180;
+  const dx = -Math.sin(y), dy = Math.cos(y) * Math.sin(p), dz = -Math.cos(y) * Math.cos(p);
+  return [m.d * dx, m.d * dy, m.d * dz];
+}
+
+function draw() {
+  const c = document.getElementById("view"), g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  g.strokeStyle = "#334155"; g.beginPath(); g.arc(160, 160, 150, 0, 2 * Math.PI); g.stroke();
+  g.fillStyle = "#94a3b8"; g.fillText("vista superior, ±250 mm", 8, 14);
+  [["L", "#38bdf8", -60], ["R", "#f59e0b", 60]].forEach(([n, col, fx]) => {
+    const m = last[n]; if (!m) return;
+    const [x, y] = tip(m), s = 150 / 250;
+    const px = 160 + fx * s + x * s, py = 160 - y * s;
+    g.strokeStyle = col; g.beginPath(); g.moveTo(160 + fx * s, 160); g.lineTo(px, py); g.stroke();
+    g.fillStyle = col; g.beginPath(); g.arc(px, py, 4 + 6 * (m.g ?? 0), 0, 2 * Math.PI); g.fill();
+  });
+  renderCard("cardL", "L", last.L); renderCard("cardR", "R", last.R);
+  requestAnimationFrame(draw);
+}
+
+async function connect() {
+  if (!("serial" in navigator)) { alert("Este navegador no tiene Web Serial. Usa Chrome o Edge."); return; }
+  port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 921600 });
+  writer = port.writable.getWriter();
+  log("Conectado");
+  const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.v === 1) { last = msg; frames++; } else log(line);
+        } catch { /* línea incompleta al conectar: se ignora */ }
+      }
+      if (buf.length > 8192) buf = "";
+    }
+  } catch (e) { log("Error: " + e.message); }
+}
+
+async function send(cmd) {
+  if (!writer) { alert("Primero conecta el mando."); return; }
+  await writer.write(new TextEncoder().encode(cmd + "\n"));
+  log("> " + cmd);
+}
+
+document.getElementById("connect").onclick = connect;
+document.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => send(b.dataset.cmd));
+document.getElementById("drift").onclick = () => {
+  driftStart = { L: last.L && { ...last.L }, R: last.R && { ...last.R } };
+  log("Prueba de deriva iniciada: deja el mando quieto 10 minutos y mira la línea 'Deriva'.");
+};
+setInterval(() => { document.getElementById("rate").textContent = frames ? ` ${frames} lecturas/s` : ""; frames = 0; }, 1000);
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
